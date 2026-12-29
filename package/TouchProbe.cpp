@@ -24,6 +24,7 @@ extern "C" {
 #include "NvtTouchCore.h"
 #include "TouchBoard.h"
 #include "TouchLid.h"
+#include "UkeM80pHover.h"
 #include "SmmuBypass.h"
 #include "UkeUsbBoard.h"
 extern const uint8_t native_touch_firmware[] __attribute__((weak_import));
@@ -48,6 +49,17 @@ volatile int native_touch_xs[NVT_SLOTS], native_touch_ys[NVT_SLOTS], native_touc
 static void (*gTouchSink)(void *);
 static void *gTouchSinkContext;
 void native_touch_set_sink(void (*sink)(void *), void *context) {gTouchSinkContext = context; __atomic_store_n(&gTouchSink, sink, __ATOMIC_RELEASE);}
+// M80p active stylus channel (enabled only when boot-arg uke-m80p=1): seqlock-published coordinates + stats.
+volatile uint32_t native_pen_seq = 0;
+volatile uint32_t native_pen_in_range = 0;
+volatile int native_pen_x = 0;
+volatile int native_pen_y = 0;
+volatile int native_pen_signal = 0;
+// [0] 0x1d frames, [1] in-range frames, [2] mid-read finger fallback, [3] pen_stage, [4] pen_rc, [5] palm-suppressed finger frames
+volatile uint32_t native_pen_stats[6] = {0, 0, 0, 0, 0, 0};
+static void (*gPenSink)(void *) = nullptr;
+static void *gPenSinkContext = nullptr;
+void native_pen_set_sink(void (*sink)(void *), void *context) {gPenSinkContext = context; __atomic_store_n(&gPenSink, sink, __ATOMIC_RELEASE);}
 }
 
 namespace {
@@ -144,6 +156,8 @@ struct Session {
     struct nvt_chip chip;
     struct nvt_bus bus;
     struct nvt_touch_core *core = nullptr;
+    struct uke_m80p_state m80p;
+    bool m80pEnable = false;
     uint32_t vals[40];
     int lastRc = 0;
     uint32_t lastLen = 0, xIrq = 0, xGeni = 0, xTx = 0, xRx = 0;
@@ -313,6 +327,20 @@ void publish(unsigned count, const nvt_contact *c) {
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1;
     if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
+}
+
+void publishPen(int inRange, int x, int y, int signal) {
+    native_pen_seq = native_pen_seq + 1;
+    __asm__ volatile("dmb ish" ::: "memory");
+    native_pen_in_range = inRange ? 1u : 0u;
+    native_pen_x = x < 0 ? 0 : (x >= UKE_M80P_LONG_AXIS_MAX ? UKE_M80P_LONG_AXIS_MAX - 1 : x);
+    // Match finger Y orientation on uke's 60x40 panel (short axis flipped).
+    const int cy = y < 0 ? 0 : (y >= UKE_M80P_SHORT_AXIS_MAX ? UKE_M80P_SHORT_AXIS_MAX - 1 : y);
+    native_pen_y = (UKE_M80P_SHORT_AXIS_MAX - 1) - cy;
+    native_pen_signal = signal > 0 ? signal : 0;
+    __asm__ volatile("dmb ish" ::: "memory");
+    native_pen_seq = native_pen_seq + 1;
+    if (void (*sink)(void *) = __atomic_load_n(&gPenSink, __ATOMIC_ACQUIRE)) sink(gPenSinkContext);
 }
 
 bool snapshot(Session &s) {
@@ -553,6 +581,13 @@ static int touchReloadFirmware(Session &s, const struct nvt_fw &fw) {
         IOSleep(50);
     }
     if (s.core) nvt_touch_reset(s.core);
+    if (s.m80pEnable && r == 0) {
+        uke_m80p_reset(&s.m80p);
+        const int penRc = nvt_sync_pen_scan(&s.chip, 1);
+        native_pen_stats[3] = s.chip.pen_stage;
+        native_pen_stats[4] = static_cast<uint32_t>(penRc);
+        IOLog("UKE TCH: m80p wake/reload stage=%u rc=%d\n", s.chip.pen_stage, penRc);
+    }
     if (gTouchPin) {
         gTouchPin[0xc / 4] = 0;
         __asm__ volatile("dsb sy" ::: "memory");
@@ -730,6 +765,18 @@ static void touchThread(void *, wait_result_t) {
             const int gmOk = nvt_set_custom_cmd(&s->chip, 0x0f, 1);
             IOLog("UKE TCH: game_mode=1 ok=%d\n", gmOk);
         }
+        unsigned m80pEnable = 0;
+        PE_parse_boot_argn("uke-m80p", &m80pEnable, sizeof m80pEnable);
+        s->m80pEnable = (m80pEnable != 0);
+        uke_m80p_reset(&s->m80p);
+        uint64_t palmGrace = 0, lastPenActive = 0;
+        nanoseconds_to_absolutetime(180000000ull, &palmGrace);
+        if (m80pEnable) {
+            const int penRc = nvt_sync_pen_scan(&s->chip, 1);
+            native_pen_stats[3] = s->chip.pen_stage;
+            native_pen_stats[4] = static_cast<uint32_t>(penRc);
+            IOLog("UKE TCH: m80p scan stage=%u rc=%d\n", s->chip.pen_stage, penRc);
+        }
         const bool irqArmed = !pollOnly && armTouchIrq(*s);
         uint32_t seen = gTouchIrqEvents;
         uint64_t dozeAfter, stallAfter, recoveryCooldown;
@@ -788,16 +835,58 @@ static void touchThread(void *, wait_result_t) {
                 ++s->fresh;
                 s->lastType = type;
                 native_touch_doze[3] = type;
-                if (type != 2 && type != 4) continue;
+                const bool peekPen = (m80pEnable != 0 && pk[NVT_THP_PEEK_DTYPE_OFF] == NVT_THP_DTYPE_PEN);
+                if (!peekPen && type != 2 && type != 4) continue;
                 native_touch_loop_step = 4;
                 const uint64_t readAt = mach_absolute_time();
-                if (nvt_read_frame(&s->chip, s->frame)) {++consecBusErr; fail(11, NVT_ERR_BUS); break;}
+                bool shortRead = false;
+                if (peekPen) {
+                    shortRead = true;
+                    if (nvt_read_frame_partial(&s->chip, s->frame, UKE_M80P_SHORT_FRAME_LEN)) {++consecBusErr; fail(11, NVT_ERR_BUS); break;}
+                } else {
+                    if (nvt_read_frame(&s->chip, s->frame)) {++consecBusErr; fail(11, NVT_ERR_BUS); break;}
+                }
                 touchCostAdd(7, readAt);
                 native_touch_cost[4] = native_touch_cost[4] + 1;
                 native_touch_loop_step = 5;
                 ++s->reads;
                 for (unsigned q = 0; q < 24; ++q) s->head[q] = s->frame[q];
                 if (!nvt_frame_header_valid(s->frame)) {++s->bad; continue;}   // torn: the chip rewrote it while it was read
+                if (shortRead && s->frame[NVT_THP_HEADER_LEN + UKE_M80P_FRAME_DTYPE_OFF] != UKE_M80P_FRAME_DTYPE_PEN) {
+                    native_pen_stats[2] = native_pen_stats[2] + 1;
+                    if (nvt_read_frame(&s->chip, s->frame)) {++consecBusErr; fail(11, NVT_ERR_BUS); break;}
+                    if (!nvt_frame_header_valid(s->frame)) {++s->bad; continue;}
+                    shortRead = false;
+                }
+                if (m80pEnable && s->frame[NVT_THP_HEADER_LEN + UKE_M80P_FRAME_DTYPE_OFF] == UKE_M80P_FRAME_DTYPE_PEN) {
+                    native_touch_valid = native_touch_valid + 1;
+                    native_pen_stats[0] = native_pen_stats[0] + 1;
+                    struct uke_m80p_sample ps = {};
+                    const bool wasInRange = s->m80p.in_range != 0;
+                    if (uke_m80p_decode_frame(&s->m80p, s->frame, UKE_M80P_SHORT_FRAME_LEN, &ps)) {
+                        const bool lidClosed = uke_keyboard_lid_closed && uke_keyboard_lid_closed();
+                        if (lidClosed) {
+                            if (wasInRange) publishPen(0, ps.x, ps.y, 0);
+                            uke_m80p_reset(&s->m80p);
+                        } else if (ps.in_range || wasInRange) {
+                            if (ps.in_range) {
+                                lastPenActive = mach_absolute_time();
+                                lastContact = lastPenActive;
+                                dozeAsked = false;
+                                native_pen_stats[1] = native_pen_stats[1] + 1;
+                                if (native_touch_contacts > 0) {
+                                    struct nvt_contact empty[1] = {};
+                                    native_touch_contacts = 0;
+                                    publish(0, empty);
+                                }
+                            }
+                            publishPen(ps.in_range, ps.x, ps.y, ps.signal);
+                        }
+                    }
+                    if ((++tick & 15) == 0) rows(*s);
+                    if (irqArmed && gTouchIrqEvents == seen) break;
+                    continue;
+                }
                 native_touch_valid = native_touch_valid + 1;
                 if (native_touch_valid == 1) IOLog("UKE TCH: first valid frame type%u\n", type);
                 const uint64_t processAt = mach_absolute_time();
@@ -814,7 +903,15 @@ static void touchThread(void *, wait_result_t) {
                 if (n >= 0) {
                     const bool lidClosed = uke_keyboard_lid_closed && uke_keyboard_lid_closed();
                     const enum touch_lid_action lidAction = touch_lid_gate_step(&lidGate, lidClosed);
-                    if (lidAction == TouchLidPass) {
+                    const uint64_t fingerNow = mach_absolute_time();
+                    const bool penSuppress = m80pEnable && (s->m80p.in_range || (lastPenActive && (fingerNow - lastPenActive) < palmGrace));
+                    if (penSuppress) {
+                        native_pen_stats[5] = native_pen_stats[5] + 1;
+                        if (native_touch_contacts > 0) {
+                            native_touch_contacts = 0;
+                            publish(0, out);
+                        }
+                    } else if (lidAction == TouchLidPass) {
                         native_touch_contacts = static_cast<uint32_t>(n);
                         if (n > 0) {
                             lastContact = mach_absolute_time();

@@ -62,6 +62,10 @@ struct nvt_chip {
     int32_t sram_first_bad[2];        // full read-back of ILM/DLM: first differing byte offset (-1 none)
     uint32_t sram_bad[2], sram_crc[2];// differing byte count and the CRC of the read-back words (same algorithm as the image CRC)
     unsigned reset_retries;           // reset-state polls before giving up (0 = the vendor's 10); one poll every 10 ms
+    // Optional M80p active stylus scan state (enabled only when uke-m80p=1).
+    unsigned pen_stage;               // 0 idle, 1 custom 0x04=1 sent, 2 select {0x7b,1} sent, 3 acknowledged
+    int pen_rc;
+    int pen_scan;                     // -1 unknown, 0 off (finger THP), 1 on (M80p active)
 };
 
 struct nvt_fw_partition {
@@ -119,7 +123,11 @@ int nvt_start_scanning(struct nvt_chip *c, struct nvt_fw_info *info);
 int nvt_frame_header_valid(const uint8_t *frame);
 // A frame is announced by a 32-byte window of its THP header (frame[NVT_THP_HEADER_LEN..+32)): cheap to read, it carries the
 // integrity words, the counter and the type, so the full 5 KB frame is only read when it is new.
-#define NVT_THP_PEEK_LEN 32
+#define NVT_THP_PEEK_LEN 64
+#define NVT_THP_PEEK_DTYPE_OFF 0x38
+#define NVT_THP_DTYPE_PEN 0x1D
+int nvt_sync_pen_scan(struct nvt_chip *c, int wanted);
+int nvt_read_frame_partial(struct nvt_chip *c, uint8_t *frame, size_t frame_len);
 int nvt_peek_frame_header(struct nvt_chip *c, uint8_t *hdr);   // hdr: NVT_THP_PEEK_LEN bytes
 int nvt_peek_valid(const uint8_t *hdr);
 unsigned nvt_peek_counter(const uint8_t *hdr);

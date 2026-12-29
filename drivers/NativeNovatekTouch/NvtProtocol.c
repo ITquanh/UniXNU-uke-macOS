@@ -294,18 +294,22 @@ next:   ;
     return ret?ret:NVT_ERR_TIMEOUT;
 }
 
-int nvt_read_frame(struct nvt_chip *c, uint8_t *frame) {
-    // The vendor driver's thp_frame has the zero offset byte of CTP_SPI_READ at index 0 and the chip's data from index 1
-    // (nvt_thp_read_frame -> CTP_SPI_READ(thp_frame, NVT_THP_FRAME_LEN) copies rbuf+2 into thp_frame+1), and every THP
-    // header offset below is defined on that buffer. Reproduce the layout: hardware showed a valid header only one byte earlier.
+int nvt_read_frame_partial(struct nvt_chip *c, uint8_t *frame, size_t frame_len) {
+    if (!frame || frame_len <= NVT_THP_HEADER_LEN || frame_len > NVT_THP_FRAME_LEN) return NVT_ERR_PARAM;
     frame[0]=0;
-    size_t total=NVT_THP_FRAME_LEN-1,done=0;
+    size_t total=frame_len-1,done=0;
     while (done<total) {
         size_t n=total-done;if (n>NVT_READ_MAX) n=NVT_READ_MAX;
         int r=nvt_read(c,c->map->event_buf+(uint32_t)done,frame+1+done,n);if (r) return r;
         done+=n;
     }
     return 0;
+}
+int nvt_read_frame(struct nvt_chip *c, uint8_t *frame) {
+    // The vendor driver's thp_frame has the zero offset byte of CTP_SPI_READ at index 0 and the chip's data from index 1
+    // (nvt_thp_read_frame -> CTP_SPI_READ(thp_frame, NVT_THP_FRAME_LEN) copies rbuf+2 into thp_frame+1), and every THP
+    // header offset below is defined on that buffer. Reproduce the layout: hardware showed a valid header only one byte earlier.
+    return nvt_read_frame_partial(c, frame, NVT_THP_FRAME_LEN);
 }
 void nvt_frame_matrix(const uint8_t *frame, int16_t *matrix) {
     for (int i=0;i<2400;++i) matrix[i]=(int16_t)((uint16_t)frame[NVT_THP_MATRIX_OFFSET+i*2]|((uint16_t)frame[NVT_THP_MATRIX_OFFSET+i*2+1]<<8));
@@ -342,7 +346,47 @@ int nvt_set_doze_delay(struct nvt_chip *c, uint16_t value) {
     uint8_t b[2]={(uint8_t)value,(uint8_t)(value>>8)};
     return nvt_write(c,NVT_DOZE_DELAY_ADDR,b,sizeof b);
 }
+static int nvt_enable_m80p_scan(struct nvt_chip *c) {
+    c->pen_stage = 1;
+    int r = nvt_set_custom_cmd(c, 0x04, 1);
+    if (r) return (c->pen_rc = r);
+    c->pen_stage = 2;
+    const uint32_t addr = c->map->event_buf + NVT_EVENT_HOST_CMD;
+    const uint8_t sel[2] = {0x7b, 0x01};
+    for (int tries = 0; tries < 10; ++tries) {
+        uint8_t ack = 0xff;
+        r = nvt_write(c, addr, sel, sizeof sel);
+        if (r) return (c->pen_rc = r);
+        delay(c, 10);
+        r = nvt_read(c, addr, &ack, 1);
+        if (r) return (c->pen_rc = r);
+        if (ack == 0) {
+            c->pen_stage = 3;
+            return (c->pen_rc = 0);
+        }
+    }
+    return (c->pen_rc = NVT_ERR_TIMEOUT);
+}
+int nvt_sync_pen_scan(struct nvt_chip *c, int wanted) {
+    if (!c || !c->map) return NVT_ERR_PARAM;
+    if (c->pen_scan < 0 || (!wanted && c->pen_scan == 1)) {
+        c->pen_scan = -1;
+        int r = nvt_set_custom_cmd(c, 0x04, 0);
+        if (r) return (c->pen_rc = r);
+        c->pen_scan = 0;
+    }
+    if (!wanted || c->pen_scan == 1) return 0;
+    int r = nvt_enable_m80p_scan(c);
+    if (r) {
+        c->pen_scan = -1;
+        if (!nvt_set_custom_cmd(c, 0x04, 0)) c->pen_scan = 0;
+        return r;
+    }
+    c->pen_scan = 1;
+    return 0;
+}
 int nvt_start_scanning(struct nvt_chip *c, struct nvt_fw_info *info) {
+    c->pen_scan = -1; c->pen_stage = 0; c->pen_rc = 0;
     int r=nvt_get_fw_info(c,info);                 // a bad info block is reported but does not stop the sequence
     int info_err=r;
     if (r==NVT_ERR_BUS) return r;

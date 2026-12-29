@@ -9,6 +9,7 @@
 #else
 #include "OriginalHidDeviceABI.h"
 #endif
+#include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -27,9 +28,12 @@ extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((w
 // Optional hardware buttons fed by the board button driver: a mask of report 2 bits, sent on every change.
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __attribute__((weak_import));
 // Optional touch digitizer fed by the board touch probe (kits/sheng/TouchProbe.cpp): finger set published with a seqlock.
+extern "C" void native_pen_set_sink(void (*)(void *), void *) __attribute__((weak_import));
 extern "C" {
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
 extern volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
+extern volatile uint32_t native_pen_seq, native_pen_in_range;
+extern volatile int native_pen_x, native_pen_y, native_pen_signal;
 }
 // Keyboard Application collection ensures the original generic keyboard
 // personality can match. Report 2 carries the Consumer buttons, bit 0 Menu (Home),
@@ -70,6 +74,20 @@ static const unsigned char touchDescriptor[]={
 // Report 3 (macOS mode, touch-hid=2): Generic Desktop Absolute Pointer/Mouse.
 // macOS WindowServer ignores Digitizer/Touch Screen (0x0D/0x04) reports but natively tracks
 // absolute Mouse (0x01/0x02) X/Y (0..32767) + Left/Right buttons via AppleUserHIDEventDriver.
+// Report 4 (opt-in uke-m80p=1): Digitizer Pen (0x0D/0x02) -> Physical Stylus (0x20).
+// 8-byte report: [0]=4, [1]=flags(bit0 Tip, bit1 InRange, bit2 Barrel, bit3 Invert, bit4 Eraser),
+// [2..3]=X (0..32767), [4..5]=Y (0..32767), [6..7]=Tip Pressure (0..8191).
+static const unsigned char penDescriptor[]={
+    0x05,0x0d, 0x09,0x02, 0xa1,0x01, 0x85,0x04,
+    0x09,0x20, 0xa1,0x00,
+    0x09,0x42, 0x09,0x32, 0x09,0x44, 0x09,0x3c, 0x09,0x45,
+    0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x05, 0x81,0x02,
+    0x75,0x03, 0x95,0x01, 0x81,0x03,
+    0x05,0x01, 0x09,0x30, 0x15,0x00, 0x26,0xff,0x7f, 0x75,0x10, 0x95,0x01, 0x81,0x02,
+    0x09,0x31, 0x81,0x02,
+    0x05,0x0d, 0x09,0x30, 0x15,0x00, 0x26,0xff,0x1f, 0x75,0x10, 0x95,0x01, 0x81,0x02,
+    0xc0, 0xc0
+};
 static const unsigned char touchMouseDescriptor[]={
     0x05,0x01,0x09,0x02,0xa1,0x01,0x09,0x01,0xa1,0x00,0x85,0x03,
     0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,0x25,0x01,0x95,0x03,0x75,0x01,0x81,0x02,
@@ -266,6 +284,14 @@ class NativeHidInput : public IOHIDDevice {
     uint8_t buttons=0;   // report 2 bits held by the hardware buttons
     bool touchEnabled=false;
     bool touchMouseMode=false;
+    bool penEnabled=false;
+    bool penPrevInRange=false;
+    uint32_t lastPenSeq=0;
+    uint32_t penLastX=0, penLastY=0;
+    uint32_t penBlePressure=0;
+    uint32_t penBleBarrel=0;       // 0=normal, 1=barrel/right-click, 2=invert+eraser
+    uint64_t penBleStamp=0;
+    uint64_t penBleTimeout=0;
     bool mouseDown=false;
     bool threeFingerLatched=false;
     unsigned lastMouseX=0,lastMouseY=0;
@@ -428,6 +454,91 @@ class NativeHidInput : public IOHIDDevice {
         native_hid_input_observed(6,result);
         native_touch_hid_reports=native_touch_hid_reports+1;
     }
+    // M80p stylus delivery (Report ID 4). Called from TouchProbe on 0x1d frames and from setProperties on BLE updates.
+    static void penNotify(void *context) {
+        NativeHidInput *self=static_cast<NativeHidInput *>(context);
+        if(self && self->inputLoop)self->inputLoop->runAction(&NativeHidInput::penAction,self);
+    }
+    static IOReturn penAction(OSObject *owner,void *,void *,void *,void *) {
+        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
+        self->penSend(false);
+        return kIOReturnSuccess;
+    }
+    static IOReturn penBleAction(OSObject *owner,void *,void *,void *,void *) {
+        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
+        self->penSend(true);
+        return kIOReturnSuccess;
+    }
+    void penSend(bool fromBle) {
+        if(!penEnabled || !hasEventDriverCached())return;
+        uint32_t inRange=penPrevInRange?1u:0u;
+        int rawX=0,rawY=0,sig=0;
+        bool haveFrame=false;
+        uint32_t before=native_pen_seq;
+        if(!(before&1) && (before!=lastPenSeq || fromBle)) {
+            __asm__ volatile("dmb ish":::"memory");
+            inRange=native_pen_in_range;
+            rawX=native_pen_x;
+            rawY=native_pen_y;
+            sig=native_pen_signal;
+            __asm__ volatile("dmb ish":::"memory");
+            if(native_pen_seq==before) {
+                lastPenSeq=before;
+                haveFrame=true;
+            }
+        }
+        if(!haveFrame && !fromBle)return;
+        unsigned nx=penLastX, ny=penLastY;
+        if(haveFrame && inRange) {
+            // uke CSOT o82 calibrated M80p axes: 32000 long x 21360 short -> 0..32767.
+            nx=transformCoordinate(rawX,32000);
+            ny=transformCoordinate(rawY,21360);
+            rotateNorm(touchRotationActive,&nx,&ny);
+            penLastX=nx; penLastY=ny;
+        }
+        if(!inRange) {
+            if(!penPrevInRange)return;
+            penPrevInRange=false;
+            unsigned char rep[8]={4,0,(unsigned char)penLastX,(unsigned char)(penLastX>>8),
+                                  (unsigned char)penLastY,(unsigned char)(penLastY>>8),0,0};
+            if(IOBufferMemoryDescriptor *b=IOBufferMemoryDescriptor::withBytes(rep,sizeof(rep),kIODirectionNone)) {
+                submitReport(b); b->release();
+            }
+            return;
+        }
+        penPrevInRange=true;
+        const uint64_t now=mach_absolute_time();
+        const uint64_t bleStamp=__atomic_load_n(&penBleStamp,__ATOMIC_ACQUIRE);
+        const bool bleFresh=(bleStamp!=0 && (now-bleStamp)<=penBleTimeout);
+        uint32_t pressure=0;
+        bool tip=false;
+        if(bleFresh) {
+            pressure=__atomic_load_n(&penBlePressure,__ATOMIC_RELAXED)&0x1fffu;
+            tip=(pressure>0);
+        } else if(sig>=520) {
+            // No BLE daemon connected yet: fallback to capacitive signal threshold so pen still writes.
+            tip=true;
+            pressure=4096u;
+        }
+        const uint32_t bmode=bleFresh ? __atomic_load_n(&penBleBarrel,__ATOMIC_RELAXED) : 0u;
+        uint8_t flags=0x02u; // InRange
+        if(bmode==2u) {
+            flags|=0x08u;    // Invert
+            if(tip)flags|=0x10u; // Eraser
+        } else {
+            if(tip)flags|=0x01u; // Tip Switch
+            if(bmode==1u)flags|=0x04u; // Barrel Switch (right-click)
+        }
+        unsigned char rep[8]={
+            4, flags,
+            (unsigned char)nx, (unsigned char)(nx>>8),
+            (unsigned char)ny, (unsigned char)(ny>>8),
+            (unsigned char)pressure, (unsigned char)(pressure>>8)
+        };
+        if(IOBufferMemoryDescriptor *b=IOBufferMemoryDescriptor::withBytes(rep,sizeof(rep),kIODirectionNone)) {
+            submitReport(b); b->release();
+        }
+    }
     // The button driver's thread calls buttonsNotify on every change of the pressed set.
     static void buttonsNotify(void *context,uint32_t mask) {
         NativeHidInput *self=static_cast<NativeHidInput *>(context);
@@ -506,9 +617,33 @@ public:
             if(OSNumber *rotNum=OSDynamicCast(OSNumber,dict->getObject("uke-touch-rotation"))) {
                 const uint32_t deg=sanitizeRotation(rotNum->unsigned32BitValue());
                 __atomic_store_n(&touchRotationReq,deg,__ATOMIC_RELAXED);
-                if(!mouseDown && prevIds[0]<0)touchRotationActive=deg;
+                if(!mouseDown && prevIds[0]<0 && !penPrevInRange)touchRotationActive=deg;
                 setProperty("uke-touch-rotation",static_cast<uint64_t>(deg),32);
                 return kIOReturnSuccess;
+            }
+            if(penEnabled) {
+                bool penUpdated=false;
+                if(OSNumber *pNum=OSDynamicCast(OSNumber,dict->getObject("uke-m80p-pressure"))) {
+                    const uint32_t v=pNum->unsigned32BitValue();
+                    if(v==0u) {
+                        __atomic_store_n(&penBlePressure,0u,__ATOMIC_RELAXED);
+                        __atomic_store_n(&penBleStamp,0ull,__ATOMIC_RELEASE);
+                    } else {
+                        const uint32_t p=(v&0x2000u)?0u:(v&0x1fffu);
+                        __atomic_store_n(&penBlePressure,p,__ATOMIC_RELAXED);
+                        __atomic_store_n(&penBleStamp,mach_absolute_time(),__ATOMIC_RELEASE);
+                    }
+                    penUpdated=true;
+                }
+                if(OSNumber *bNum=OSDynamicCast(OSNumber,dict->getObject("uke-m80p-barrel"))) {
+                    const uint32_t bm=bNum->unsigned32BitValue();
+                    __atomic_store_n(&penBleBarrel,bm<=2u?bm:0u,__ATOMIC_RELAXED);
+                    penUpdated=true;
+                }
+                if(penUpdated) {
+                    if(inputLoop)inputLoop->runAction(&NativeHidInput::penBleAction,this);
+                    return kIOReturnSuccess;
+                }
             }
         }
         return IOHIDDevice::setProperties(properties);
@@ -527,7 +662,7 @@ public:
         }
         const unsigned char *tdesc=touchMouseMode?touchMouseDescriptor:touchDescriptor;
         const size_t tsize=touchMouseMode?sizeof(touchMouseDescriptor):sizeof(touchDescriptor);
-        unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
+        unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)+sizeof(penDescriptor)];
         size_t size;
         if(touchOnly){size=tsize;memcpy(combined,tdesc,size);}
         else{
@@ -536,6 +671,7 @@ public:
             // and user client attach on hardware); the separate digitizer device is the opt-in sheng-touch-split.
             if(touchEnabled){memcpy(combined+size,tdesc,tsize);size+=tsize;}
         }
+        if(penEnabled){memcpy(combined+size,penDescriptor,sizeof(penDescriptor));size+=sizeof(penDescriptor);}
         *out=IOBufferMemoryDescriptor::withBytes(combined,size,kIODirectionNone);
         return *out?kIOReturnSuccess:kIOReturnNoMemory;
     }
@@ -548,6 +684,9 @@ public:
         const bool haveTouchArg=!buttonsOnly && (PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) || PE_parse_boot_argn("sheng-touch-hid",&touch,sizeof(touch)));
         touchEnabled=haveTouchArg && (touch==1 || touch==2);
         touchMouseMode=haveTouchArg && touch==2;
+        unsigned m80pArg=0;
+        penEnabled=!buttonsOnly && (touchOnly||touchEnabled) && PE_parse_boot_argn("uke-m80p",&m80pArg,sizeof(m80pArg)) && m80pArg!=0;
+        nanoseconds_to_absolutetime(500000000ull,&penBleTimeout);
         if(buttonsOnly){setProperty("Built-In",true);setProperty("UkePhysicalButtons",true);}
         // DigitizerCollectionDispatch: IOHIDEventDriver (setDigitizerProperties) reads it up the service plane and then sends each
         // report's fingers as one digitizer collection with a child per finger. Without it a touch screen gets one event per finger,
@@ -596,6 +735,10 @@ public:
             touchRotationActive=deg;
             setProperty("uke-touch-rotation",static_cast<uint64_t>(deg),32);
             if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
+            if(penEnabled) {
+                setProperty("UkeM80pStylus",true);
+                if(&native_pen_set_sink)native_pen_set_sink(&NativeHidInput::penNotify,this);
+            }
         }
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
         setProperty("OfflineInputProbe",true);
@@ -604,6 +747,7 @@ public:
     }
     void stop(IOService *provider) override {
         if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
+        if(penEnabled && &native_pen_set_sink)native_pen_set_sink(nullptr,nullptr);
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);
